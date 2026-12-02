@@ -1,6 +1,6 @@
 # Project ARGO — Development Summary
 *Technical summary for development continuation. Last updated
-2026-11. Supersedes the 2026-07 handoff version (which described the
+2026-12. Supersedes the 2026-07 handoff version (which described the
 pre-evaluation-harness architecture).*
 
 ---
@@ -22,9 +22,12 @@ whether a learned policy can cut that waiting without giving up safety.
 
 **Headline result** (paired A/B, 40 seeds, identical traffic per pair —
 see *Round trip + A/B* below): learned policy and rule both 40/40
-success with 0 collisions / 0 near-misses; mean crossing hold 0.49s vs
-1.06s, and 0.85s vs 1.83s (−54%) on the 23 contested seeds. The README
-now leads with this framing (*The problem* / *The result* sections).
+success with 0 collisions / 0 near-misses; mean crossing hold 0.62s vs
+1.06s, and 1.03s vs 1.76s (−41%) on the 24 contested seeds. The learned
+policy was faster on 7 seeds and never slower. This replaces an earlier
+−54% (0.49s), which rested on a biased update rule and a too-coarse 7–9m
+bucket. See *Terminal crossing reward* below. The README leads with
+this framing (*The problem* / *The result* sections).
 
 Goals:
 1. A portfolio piece demonstrating autonomous navigation, RL, and
@@ -47,7 +50,7 @@ airport-robot/
 ├── evaluation/             # Eval records + learning curves (committed portfolio artifacts)
 ├── ab_comparison/          # A/B records + figure (committed)
 ├── docs/                   # Captured runs: demo.gif, two_robots.gif
-├── tests/                  # pytest suite (36 tests: unit + headless end-to-end)
+├── tests/                  # pytest suite (39 tests: unit + headless end-to-end)
 ├── .github/workflows/ci.yml# CI: runs the suite on every push / PR
 ├── README.md               # User-facing documentation
 └── PROJECT_ARGO_SUMMARY.md # This file
@@ -168,7 +171,7 @@ The robot climbs connector B and crosses this road perpendicular to
 traffic — a genuine gap-acceptance decision, made by the agent:
 
 ```
-State:   10 = 5 gap buckets [0–3, 3–5, 5–7, 7–9, 9+ m]
+State:   12 = 6 gap buckets [0–3, 3–5, 5–7, 7–8, 8–9, 9+ m]
               × car direction {receding, approaching}
          encoding: q_state = bucket*2 + (1 if approaching)
 Actions: 0=WAIT, 1=GO — ONE decision per approach (latched via
@@ -178,15 +181,22 @@ Reward:  GO  — resolved AFTER the robot clears the zone, from the
                (NEAR_MISS_DISTANCE), −10 otherwise
          WAIT — +10 − 1/s waited, granted when the predicted-time
                check clears the road (direction-aware release)
-α=0.3, γ=0.9, ε=0.30 ×0.85/run, floor 0.05
-Q-table: q_table.json (10×2); state-layout validated on load and
-         auto-reset with a notice if the schema changed
+Update:  terminal one-step, Q(s,a) += α(r − Q(s,a)), no γ·max Q(s');
+         an action's first try sets Q(s,a) = r outright
+α=0.3, ε=0.30 ×0.85/run, floor 0.05
+Q-table: q_table.json (12×2, tagged update_rule="terminal");
+         state layout validated on load and auto-reset with a notice
+         if the schema changed; an untagged (bootstrapped) table is
+         moved to q_table.bootstrapped.json and learning restarts
 ```
 
 The direction bit is what makes the middle buckets learnable: a 6m gap
 behind a receding car is safe (GO), the same gap in front of an
 approaching car is a near-miss (WAIT). Decision zone: |x−14| < 1.5,
-y ∈ (6, 9); the GO reward resolves on zone exit.
+y ∈ (6, 9); the GO reward resolves on zone exit. The 7–9m split at 8m
+matters for the same reason: the service-road car always moves at
+4 m/s and the robot needs ~1.8s to clear the lane, so an approaching
+car at 7m can mean a near miss while one at 9m is safely behind.
 
 ---
 
@@ -234,7 +244,15 @@ Every run prints
 `RESULT success=… sim_time=… collisions=… near_misses=… go=… wait=…
 epsilon=… run=…`.
 
-**Measured baselines (2026-07-11), the portfolio pair:**
+**Current learning run (2026-12, terminal update, 12 states)** —
+100 unseeded episodes from a blank table
+(`evaluation/learning_curve_terminal-reward.png`): 100% success, mean
+25.7s, 3 collisions and 7 near misses in total. All 7 incident
+episodes fall within the first 49 (episodes 4, 7, 14, 16, 21, 27, 49);
+none in the final 50. 57 GO / 42 WAIT.
+
+**Earlier baselines (2026-07-11, bootstrapped update, 10 states),
+kept for reference:**
 - **Learning from scratch** — 100 unseeded episodes, blank table,
   ε 0.30→0.05 (`evaluation/learning_curve_from-scratch.png`): 100% success, mean
   25.4s, 1 collision + 6 near-misses total, with 5 of 6 incident
@@ -292,33 +310,34 @@ otherwise swamp the effect. New `hold=` field in RESULT measures seconds
 held at that crossing, from the commanded signal and position, so both
 policies are scored identically.
 
-Result (40 paired seeds): **both 40/40 success, 0 collisions, 0 near
-misses; mean crossing hold 0.49s (Q) vs 1.06s (rule)**. On the 23
-contested seeds: 0.85s vs 1.83s, a 54% delay reduction at equal safety.
-Q faster on 9 seeds, rule faster on 0, tied on 31. -> ab_comparison/ab_comparison.png
-(Contested = either arm held > 0.05s; faster/tied use the same 0.05s
-margin. Figures re-verified against ab_comparison.json, 2026-11.)
+Result (40 paired seeds, 2026-12 policy): **both 40/40 success, 0
+collisions, 0 near misses; mean crossing hold 0.62s (Q) vs 1.06s
+(rule)**. On the 24 contested seeds: 1.03s vs 1.76s, a 41% delay
+reduction at equal safety. Q faster on 7 seeds, rule faster on 0, tied
+on 33. -> ab_comparison/ab_comparison.png (Contested = either arm held
+> 0.05s; faster/tied use the same 0.05s margin.)
 
-**Reproducing it from a clone** (2026-11): `q_table.json` is gitignored,
-so plain `--ab` on a fresh clone would freeze a *blank* table. Use
-`--ab 40 --q-from evaluation/eval_results_trained-policy.json`, which
-hands the committed `final_q_table` to the sim via `SIM_Q_FILE`. That
-table (run 121) isn't the exact one the A/B was recorded with (run 141),
-but a frozen greedy policy only acts on each state's argmax. The run-141
-table wasn't saved, so that can't be compared directly; the committed
-table and the later run-276 `q_table.json` share every argmax, and the
-re-run below made the recorded decision on every seed.
+The earlier policy (bootstrapped update, 10 states) scored 0.49s vs
+1.06s, 0.85s vs 1.83s (−54%) on 23 contested seeds. The new one differs
+on three seeds only. On seeds 17 and 34 an approaching car was 7.7–7.9m
+out: the old policy crossed, while the new one waits, like the rule. In
+training, a GO in that state caused a near miss. On seed 18 there's a
+0.13s pause behind a car that has just passed. That record is kept as
+`evaluation/eval_results_trained-policy.json`. It uses the 10-state
+layout, so `--q-from` now rejects it with an "older state layout"
+error; reproduce it from commit `bb8b060`.
 
-Verified by re-running exactly that with `q_table.json` removed: every
-seed's success, collisions, near-misses and GO/WAIT decision matched the
-recording, and both arms' mean holds came out the same (0.49s vs
-1.06s). Per-seed timings drifted by ≤ 0.03s (not investigated: the sim
-gained the round-trip and fleet code after the A/B was recorded, and
-the Python build changed). One effect of that drift: seed 7's rule hold
-went 0.05 → 0.06s, crossing the 0.05s contested threshold, so a re-run
-reports 24 contested seeds / Q faster on 10 / 0.82s vs 1.76s (−53%)
-instead of 23 / 9 / 0.85s vs 1.83s (−54%). Same decisions throughout;
-the committed `ab_comparison.json` keeps the original recording.
+**Reproducing it from a clone:** `q_table.json` is gitignored, so plain
+`--ab` on a fresh clone would freeze a *blank* table. Use
+`--ab 40 --q-from evaluation/eval_results_terminal-reward.json`, which
+hands the committed `final_q_table` to the sim via `SIM_Q_FILE`. That is
+the table at the end of training. The A/B was first recorded on the
+same table after `--explore` had filled two more actions, but the
+frozen greedy policy only acts on each state's argmax, and every argmax
+is the same. Verified 2026-12: re-running from the committed record
+reproduced every seed's success, collisions, near misses and GO/WAIT
+decision, with hold times identical to the hundredth. The committed
+`ab_comparison.json` is that re-run (its `q_source` names the record).
 
 **Round trip** (`SIM_RETURN=1`, opt-in). Gate -> depot by a different
 route: apron (offset lane) -> Gate A connector -> service road ->
@@ -394,18 +413,26 @@ caused the same flicker by swapping z-order every frame.
    table it filled all four gaps (0–3m, 3–5m and 5–7m receding WAIT;
    7–9m receding GO) in 19 episodes, and the greedy policy didn't
    change.
-7. **WAIT values are inflated relative to GO.** The 7–9m receding
-   state still prefers WAIT after GO was tried there (WAIT +75.35 vs GO
-   +3.00), so lack of samples wasn't the reason. The update is
-   asymmetric. A WAIT resolves while a car is still nearby, so it
-   bootstraps on that state's high max (γ·max Q(s')). A GO resolves
-   after the robot has cleared the road, when the next state is usually
-   9m+, which is never consulted and stays 0. So one safe GO earns 0.3 ×
-   10 = 3.0, while WAIT compounds towards 10/(1−γ). This is harmless in
-   practice, because the predictive release crosses almost immediately.
-   But it biases the learned policy towards WAIT. Treating each crossing
-   as terminal (no bootstrap) for both actions would compare them
-   fairly.
+7. **WAIT values were inflated relative to GO (fixed 2026-12).** Under
+   the old bootstrapped update, a WAIT resolved with a car still nearby
+   and built on that state's value (γ·max Q(s')), while a GO usually
+   resolved on the never-consulted 9m+ state, worth 0. WAIT values
+   compounded towards 10/(1−γ) = 100 while one safe GO scored 3.0
+   (e.g. 7–9m receding: WAIT +75.35 vs GO +3.00). Each crossing is now a
+   terminal one-step update. Two more changes were needed before that
+   paid off:
+   - **First-try value = reward.** Stepping 30% from a placeholder 0 left
+     rarely tried actions underrated: a safe first GO scored 3.0 against
+     a well-sampled WAIT of ~9.
+   - **7–9m split at 8m.** As one bucket it averaged a risky 7m approach
+     with a safe 9m one, so an honest GO value sat below WAIT, and the
+     robot held at 9m. With only these first two fixes the A/B lost to
+     the rule (1.39s vs 1.06s, 1 collision). With the split it wins
+     (0.62s vs 1.06s, 0 collisions).
+8. **Thin samples in some states.** 7–8m approaching has tried GO twice
+   (one near miss, one safe; Q = −4.0) and WAIT never (still 0), so its
+   WAIT choice is cautious rather than measured. A longer `--explore`
+   or more training would firm it up.
 
 ---
 
@@ -424,7 +451,7 @@ MIN_CROSSING_TIME = 2.5     # predictive crossing threshold (s)
 CROSSING_STOP_MARGIN = 2.0  # hold window start before a road (m)
 CROSSING_COMMIT_MARGIN = 1.0# hold window end / commit line (m)
 NEAR_MISS_DISTANCE = 2.0    # Q-reward near-miss radius (m)
-GAP_BUCKETS = [3, 5, 7, 9]  # Q-state distance boundaries (m)
+GAP_BUCKETS = [3, 5, 7, 8, 9]  # Q-state distance boundaries (m)
 ```
 
 ---
@@ -440,9 +467,10 @@ GAP_BUCKETS = [3, 5, 7, 9]  # Q-state distance boundaries (m)
       episodes with `SIM_EXPLORE=1` (never-tried actions first) until
       every consulted state has tried both, then reports greedy-policy
       changes for a frozen `--ab` re-measure (2026-11)
-- [ ] **Terminal crossing reward** — stop bootstrapping the
-      crossing update so WAIT and GO compete on equal terms (see
-      limitation 7)
+- [x] **Terminal crossing reward** — one-step update with no
+      bootstrap, first try = reward, 7–9m split at 8m (12 states);
+      retrained and re-measured: −41% contested hold at equal safety,
+      replacing the biased −54% (see limitation 7) (2026-12)
 - [ ] **Multi-crossing Q-learning** — extend the agent to the apron
       roads (shared table keyed by road, or add car speed to state)
 - [x] **Larger evaluation batches** — 100-episode trained-policy run

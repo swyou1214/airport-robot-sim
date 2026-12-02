@@ -22,4 +22,5 @@ Screenshot *.png
 # deliberately -- they're the measured portfolio artifacts the README
 # refers to, and they include the final trained table for reference.
 q_table.json
+q_table.*.json
 learned_obstacles.json

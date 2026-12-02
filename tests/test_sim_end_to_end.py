@@ -101,7 +101,7 @@ def _uniform_q_table(tmp_path, action):
     where SIM_Q_FILE can point at it."""
     row = [5.0, 0.0] if action == "WAIT" else [0.0, 5.0]
     path = tmp_path / f"q_{action}.json"
-    path.write_text(json.dumps({"q_table": [list(row) for _ in range(10)]}))
+    path.write_text(json.dumps({"q_table": [list(row) for _ in range(12)]}))
     return path
 
 
@@ -148,7 +148,7 @@ def test_sim_explore_takes_the_untried_action(tmp_path):
     with WAIT untried, so seed 205's contested crossing must WAIT, and
     learning (on, unlike a frozen run) must give WAIT a value."""
     table = tmp_path / "q_explore.json"
-    table.write_text(json.dumps({"q_table": [[0.0, 5.0] for _ in range(10)],
+    table.write_text(json.dumps({"q_table": [[0.0, 5.0] for _ in range(12)],
                                  "epsilon": 0.0}))
     q_json = ROOT / "q_table.json"
     before = q_json.read_bytes() if q_json.exists() else None
@@ -173,3 +173,49 @@ def test_sim_explore_refuses_a_frozen_run():
                           cwd=str(ROOT), timeout=300)
     assert proc.returncode != 0
     assert "SIM_FREEZE_Q" in proc.stderr
+
+
+def test_crossing_update_is_terminal(tmp_path):
+    """Each crossing is a one-step decision: Q(s,a) += α(r − Q(s,a)),
+    with no γ·max Q(s') term. With every state at WAIT=1, GO=5 and
+    ε=0, seed 205 GOes at each crossing decision (it makes two, in
+    different states), and each reward is ±10, so every decided state
+    must land on exactly 5 + 0.3(±10 − 5): 6.5 or 0.5. The old
+    bootstrapped rule would add 0.3·0.9·5 = 1.35 on top. Every other
+    state stays as it was."""
+    table = tmp_path / "q_terminal.json"
+    start = [[1.0, 5.0] for _ in range(12)]
+    table.write_text(json.dumps({"q_table": start, "epsilon": 0.0}))
+    result = run_sim({"SIM_SEED": "205", "SIM_TIME_LIMIT": "150",
+                      "SIM_Q_FILE": str(table)})
+    assert result["success"] == "1"
+    assert int(result["go"]) >= 1 and int(result["wait"]) == 0
+    saved = json.loads(table.read_text())
+    assert saved["update_rule"] == "terminal"
+    changed = [s for s in range(12) if saved["q_table"][s] != start[s]]
+    assert len(changed) == int(result["go"])
+    for s in changed:
+        wait_q, go_q = saved["q_table"][s]
+        assert wait_q == 1.0
+        assert go_q == pytest.approx(6.5) or go_q == pytest.approx(0.5)
+
+
+def test_first_try_sets_the_value_to_the_reward(tmp_path):
+    """A never-tried action's 0 is a placeholder, so its first update
+    takes the reward outright instead of stepping 30% from 0. With
+    GO untried everywhere, explore mode GOes at each of seed 205's
+    decisions, and each decided state's GO must be exactly ±10 (the
+    stepped rule would give ±3)."""
+    table = tmp_path / "q_first.json"
+    start = [[1.0, 0.0] for _ in range(12)]
+    table.write_text(json.dumps({"q_table": start, "epsilon": 0.0}))
+    result = run_sim({"SIM_SEED": "205", "SIM_TIME_LIMIT": "150",
+                      "SIM_EXPLORE": "1", "SIM_Q_FILE": str(table)})
+    assert result["success"] == "1"
+    assert int(result["go"]) >= 1
+    saved = json.loads(table.read_text())["q_table"]
+    changed = [s for s in range(12) if saved[s] != start[s]]
+    assert len(changed) == int(result["go"])
+    for s in changed:
+        assert saved[s][0] == 1.0
+        assert saved[s][1] in (10.0, -10.0)

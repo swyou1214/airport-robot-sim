@@ -637,8 +637,8 @@ def update_cars(dt):
 # of (state, action) pairs purely from experience.
 #
 # STATE:  the gap distance to the nearest car at the crossing
-#         point, discretised into 5 buckets, combined with whether
-#         that car is APPROACHING or RECEDING -- 10 states total.
+#         point, discretised into 6 buckets, combined with whether
+#         that car is APPROACHING or RECEDING -- 12 states total.
 #         Direction matters as much as distance: a 6m gap behind a
 #         receding car is completely safe, while the same 6m gap in
 #         front of a fast approaching car is a near-miss. Without
@@ -654,10 +654,23 @@ def update_cars(dt):
 #              so the robot is incentivised to find tighter gaps
 #              rather than always waiting for a huge clear road)
 #
-# Q-TABLE: 10 states × 2 actions, stored as a flat list in JSON
-#          and updated after every crossing decision using the
-#          standard Q-learning update rule:
-#          Q(s,a) += α * (r + γ * max(Q(s')) - Q(s,a))
+# Q-TABLE: 12 states × 2 actions, stored as a flat list in JSON
+#          and updated after every crossing decision. Each crossing
+#          is treated as a TERMINAL one-step decision, so there's
+#          no bootstrap term:
+#          Q(s,a) += α * (r - Q(s,a))
+#          Q(s,a) is then a running estimate of that action's
+#          reward in that state. An earlier version used the full
+#          Q-learning target r + γ·max Q(s'). That was unfair
+#          between the actions. A WAIT resolves while a car is
+#          still near, so it bootstrapped on a high-valued state.
+#          A GO resolves once the road is behind the robot, where
+#          s' is usually 9m+, which is never consulted and stays
+#          0. WAIT values compounded towards 10/(1-γ) = 100 while
+#          a safe GO could only reach 10, biasing the agent
+#          towards waiting. A crossing's outcome doesn't depend on
+#          any later crossing decision, so there's no future value
+#          to bootstrap on.
 #
 # EXPLORATION: ε-greedy -- with probability ε the robot picks
 #          a random action (explore), otherwise it picks the
@@ -674,17 +687,32 @@ Q_FILE = SIM_Q_FILE or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "q_table.json")
 
 # Gap buckets: distance from nearest car to the crossing point (metres)
-GAP_BUCKETS = [3.0, 5.0, 7.0, 9.0]  # boundaries; 5 distance buckets,
-                                     # x 2 car directions = 10 states
+GAP_BUCKETS = [3.0, 5.0, 7.0, 8.0, 9.0]  # boundaries; 6 distance
+                                          # buckets x 2 car directions
+                                          # = 12 states
+# 7-9m is split at 8m. The service-road car always moves at 4 m/s, and
+# the robot needs ~1.8s to clear the lane, so an approaching car at 7m
+# can mean a near miss while one at 9m is safely behind. As a single
+# bucket, the two averaged out: an honest GO value there sat below WAIT
+# and the robot held for cars it could have crossed in front of. (The
+# last boundary is also the cutoff: at 9m+ the agent isn't consulted.)
 ACTION_WAIT = 0
 ACTION_GO   = 1
 
 # Q-learning hyperparameters
 Q_ALPHA   = 0.3   # learning rate   -- how fast Q-values update
-Q_GAMMA   = 0.9   # discount factor -- how much future reward matters
 Q_EPSILON = 0.3   # initial exploration rate (decays over runs)
 Q_EPSILON_DECAY = 0.85  # multiply epsilon by this each run
 Q_EPSILON_MIN   = 0.05  # never go fully greedy
+
+# Tag saved with every table this version learns. A q_table.json
+# without it was learned with the old bootstrapped update, so its
+# values sit on a different scale (WAIT inflated towards 100, GO
+# capped at 10). Continuing to learn on it would mix the two
+# rules, so it is set aside and learning starts fresh.
+Q_UPDATE_RULE = "terminal"
+Q_FILE_BOOTSTRAPPED = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "q_table.bootstrapped.json")
 
 def load_q_table():
     n_states = (len(GAP_BUCKETS) + 1) * 2  # gap buckets x car direction
@@ -706,9 +734,22 @@ def load_q_table():
         try:
             with open(Q_FILE) as f:
                 data = json.load(f)
-                if len(data["q_table"]) == n_states:
+            if (len(data["q_table"]) == n_states
+                    and data.get("update_rule") != Q_UPDATE_RULE):
+                if not SIM_FREEZE_Q:
+                    os.replace(Q_FILE, Q_FILE_BOOTSTRAPPED)
+                    print("q_table.json was learned with the old "
+                          "bootstrapped update -- moved it to "
+                          "q_table.bootstrapped.json and starting fresh.")
+                else:
+                    # A frozen run writes nothing, so leave the file
+                    # where it is and simply evaluate it as-is.
                     return (data["q_table"], data["epsilon"],
                             data["run_count"], data["total_crossings"])
+            elif len(data["q_table"]) == n_states:
+                return (data["q_table"], data["epsilon"],
+                        data["run_count"], data["total_crossings"])
+            else:
                 # A table saved before the direction bit existed (or
                 # after any other state-layout change) can't be reused
                 # -- its indices mean different situations now.
@@ -726,11 +767,12 @@ def save_q_table(q_table, epsilon, run_count, total_crossings):
             "q_table": q_table,
             "epsilon": round(epsilon, 4),
             "run_count": run_count,
-            "total_crossings": total_crossings
+            "total_crossings": total_crossings,
+            "update_rule": Q_UPDATE_RULE
         }, f, indent=2)
 
 def gap_to_bucket(gap_metres):
-    """Discretise a continuous gap distance into one of 5 buckets."""
+    """Discretise a continuous gap distance into one of the buckets."""
     for i, boundary in enumerate(GAP_BUCKETS):
         if gap_metres < boundary:
             return i
@@ -953,13 +995,22 @@ def choose_action(state, epsilon):
     # Exploit: pick action with highest Q-value; default to GO on tie
     return ACTION_GO if q_table[state][ACTION_GO] >= q_table[state][ACTION_WAIT] else ACTION_WAIT
 
-def q_update(state, action, reward, next_state):
-    """Standard Q-learning update."""
+def q_update(state, action, reward):
+    """Terminal one-step update: move Q(s,a) towards the crossing's
+    reward (no bootstrap; see the Q-TABLE note above).
+
+    An action's first try sets Q(s,a) to that reward outright. The
+    starting 0 is a placeholder, not an estimate, and stepping 30%
+    of the way from it would leave a rarely tried action
+    underestimated for many samples: one safe GO would score 3.0,
+    while a WAIT chosen often had already climbed to ~9."""
     if SIM_FREEZE_Q:
         return   # evaluation run: measure the policy, don't change it
-    best_next = max(q_table[next_state])
+    if q_table[state][action] == 0.0:   # never tried (see untried_action)
+        q_table[state][action] = float(reward)
+        return
     q_table[state][action] += Q_ALPHA * (
-        reward + Q_GAMMA * best_next - q_table[state][action])
+        reward - q_table[state][action])
 
 q_table, q_epsilon, q_run_count, q_total_crossings = load_q_table()
 q_run_count += 1
@@ -972,7 +1023,7 @@ print(f"Q-learning: run #{q_run_count}, ε={q_epsilon:.2f}, "
       + (f"  [Q-table: {SIM_Q_FILE}]" if SIM_Q_FILE else "")
       + (f"  [crossing controller: {SIM_CROSSING.upper()}]"
          if SIM_CROSSING != "q" else ""))
-bucket_labels = ["0-3m", "3-5m", "5-7m", "7-9m", "9m+"]
+bucket_labels = ["0-3m", "3-5m", "5-7m", "7-8m", "8-9m", "9m+"]
 
 def state_label(s):
     """Human-readable name for a Q-state: gap bucket + car direction."""
@@ -1978,8 +2029,7 @@ while True:
                     if not safe:
                         r.episode_near_misses += 1
                     reward = 10.0 if safe else -10.0
-                    next_state = q_state(*crossing_gap_and_direction())
-                    q_update(r.q_current_state, ACTION_GO, reward, next_state)
+                    q_update(r.q_current_state, ACTION_GO, reward)
                     q_total_crossings += 1
                     save_q_table(q_table, q_epsilon, q_run_count, q_total_crossings)
                     print(f"Q-agent: crossing complete -- closest car "
@@ -2063,8 +2113,7 @@ while True:
                         eta = car_time_to_crossing(Q_CROSSING_Y, Q_CROSSING_X)
                         if eta >= MIN_CROSSING_TIME:
                             reward = 10.0 - r.q_wait_cost
-                            next_state = q_state(*crossing_gap_and_direction())
-                            q_update(r.q_current_state, ACTION_WAIT, reward, next_state)
+                            q_update(r.q_current_state, ACTION_WAIT, reward)
                             q_total_crossings += 1
                             save_q_table(q_table, q_epsilon, q_run_count, q_total_crossings)
                             print(f"Q-agent: road clear (next car {eta:.1f}s out) "

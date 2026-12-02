@@ -44,19 +44,31 @@ def write_json(path, data):
     return path
 
 
+# The committed record of the current policy -- what `--ab --q-from`
+# points at on a fresh clone.
+TRAINED_RECORD = ROOT / "evaluation" / "eval_results_terminal-reward.json"
+
+
 def test_load_q_source_reads_q_table_file(tmp_path):
-    f = write_json(tmp_path / "q.json", {"q_table": [[1.0, 2.0], [0, 3]],
-                                         "epsilon": 0.05})
-    assert ev.load_q_source(f) == [[1.0, 2.0], [0, 3]]
+    table = [[1.0, 2.0]] + [[0, 3]] * (ev.N_STATES - 1)
+    f = write_json(tmp_path / "q.json", {"q_table": table, "epsilon": 0.05})
+    assert ev.load_q_source(f) == table
 
 
 def test_load_q_source_reads_committed_eval_record():
     """The committed trained-policy record is what `--ab --q-from` points
     at on a fresh clone, so it must stay loadable."""
-    table = ev.load_q_source(
-        ROOT / "evaluation" / "eval_results_trained-policy.json")
-    assert len(table) == 10
+    table = ev.load_q_source(TRAINED_RECORD)
+    assert len(table) == ev.N_STATES
     assert all(len(row) == 2 for row in table)
+
+
+def test_load_q_source_rejects_an_older_state_layout():
+    """The pre-split 10-state record (7-9m as one bucket) can't drive
+    the 12-state sim -- its indices mean different gaps now."""
+    with pytest.raises(ValueError, match="older state layout"):
+        ev.load_q_source(
+            ROOT / "evaluation" / "eval_results_trained-policy.json")
 
 
 @pytest.mark.parametrize("data", [
@@ -89,15 +101,14 @@ def test_untried_pairs_finds_zero_actions():
 def test_untried_pairs_skips_the_never_consulted_9m_states():
     """The last two states (9m+) are never consulted, so their zeros
     aren't gaps exploration can fill."""
-    table = [[1.0, 2.0]] * 8 + [[0.0, 0.0], [0.0, 0.0]]
+    table = [[1.0, 2.0]] * 10 + [[0.0, 0.0], [0.0, 0.0]]
     assert ev.untried_pairs(table) == []
 
 
 def test_untried_pairs_on_committed_trained_table():
-    table = ev.load_q_source(
-        ROOT / "evaluation" / "eval_results_trained-policy.json")
+    table = ev.load_q_source(TRAINED_RECORD)
     for s, a in ev.untried_pairs(table):
-        assert table[s][a] == 0.0 and s < 8
+        assert table[s][a] == 0.0 and s < ev.N_STATES - 2
 
 
 def test_greedy_policy_breaks_ties_toward_go():
@@ -107,5 +118,6 @@ def test_greedy_policy_breaks_ties_toward_go():
 
 def test_state_name_matches_sim_labels():
     assert ev.state_name(0) == "0-3m rcdg"
-    assert ev.state_name(7) == "7-9m appr"
-    assert ev.state_name(9) == "9m+ appr"
+    assert ev.state_name(7) == "7-8m appr"
+    assert ev.state_name(9) == "8-9m appr"
+    assert ev.state_name(11) == "9m+ appr"

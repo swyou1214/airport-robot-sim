@@ -22,7 +22,7 @@ Usage:
   python evaluate.py --seed-start 1   # reproducible seeds 1..N
   python evaluate.py --time-limit 180 # per-episode sim-time cap (s)
   python evaluate.py --ab 40          # paired A/B vs the rule baseline
-  python evaluate.py --ab 40 --q-from evaluation/eval_results_trained-policy.json
+  python evaluate.py --ab 40 --q-from evaluation/eval_results_terminal-reward.json
                                       # A/B on the committed trained table
   python evaluate.py --explore 30     # fill never-tried Q-state actions
 """
@@ -108,7 +108,7 @@ def load_q_snapshot():
 def load_q_source(path):
     """Read a Q-table from either a q_table.json-style file
     ({"q_table": ...}) or an evaluation record ({"final_q_table": ...},
-    e.g. the committed evaluation/eval_results_trained-policy.json).
+    e.g. the committed evaluation/eval_results_terminal-reward.json).
     Raises ValueError if neither holds a table of [WAIT, GO] pairs --
     the A/B must never fall back to an untrained policy unnoticed."""
     try:
@@ -127,6 +127,10 @@ def load_q_source(path):
                          f"of [WAIT, GO] value pairs")
     if not any(any(row) for row in table):
         raise ValueError(f"{path} holds an all-zero (untrained) Q-table")
+    if len(table) != N_STATES:
+        raise ValueError(f"{path} has {len(table)} states, but the sim now "
+                         f"uses {N_STATES} -- it was learned with an older "
+                         f"state layout")
     return table
 
 
@@ -153,7 +157,9 @@ def rolling_success(successes, window=10):
     return rates
 
 
-GAP_LABELS = ["0-3m", "3-5m", "5-7m", "7-9m", "9m+"]
+GAP_LABELS = ["0-3m", "3-5m", "5-7m", "7-8m", "8-9m", "9m+"]
+# Mirror of robot_sim's layout: one state per gap bucket x car direction.
+N_STATES = len(GAP_LABELS) * 2
 
 
 def state_name(s):
@@ -187,6 +193,14 @@ def run_explore(max_episodes, time_limit, seed_start=None):
     if before is None:
         raise SystemExit("No q_table.json to explore -- train one first "
                          "(`python evaluate.py -n 100`).")
+    with open(Q_FILE) as f:
+        if json.load(f).get("update_rule") != "terminal":
+            # The sim would set this table aside on its first episode
+            # (see robot_sim.Q_UPDATE_RULE), so there'd be nothing of
+            # it left to explore.
+            raise SystemExit("q_table.json was learned with the old "
+                             "bootstrapped update -- retrain first "
+                             "(`python evaluate.py --fresh -n 100`).")
     todo = untried_pairs(before)
     action_name = ("WAIT", "GO")
     if not todo:
@@ -415,7 +429,7 @@ def run_ab(n, time_limit, seed_start, q_from=None):
                   "untrained policy. Train one first "
                   "(`python evaluate.py -n 100`) or evaluate the committed "
                   "table with `--q-from "
-                  "evaluation/eval_results_trained-policy.json`.\n")
+                  "evaluation/eval_results_terminal-reward.json`.\n")
         _run_ab(n, time_limit, seed_start, {}, "q_table.json")
         return
 

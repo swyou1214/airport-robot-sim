@@ -51,28 +51,38 @@ under both controllers so traffic timing is identical:
 |---|---|---|
 | Missions completed | 40 / 40 | 40 / 40 |
 | Collisions / near-misses | 0 / 0 | 0 / 0 |
-| Mean hold at the crossing | **0.49s** | 1.06s |
-| Mean hold, seeds with traffic in play (23 of 40) | **0.85s** | 1.83s |
-| Seeds where this policy was faster | 9 | 0 |
+| Mean hold at the crossing | **0.62s** | 1.06s |
+| Mean hold, seeds with traffic in play (24 of 40) | **1.03s** | 1.76s |
+| Seeds where this policy was faster | 7 | 0 |
 
-**Same safety record, 54% less waiting** on the crossings where traffic
-actually mattered — and the learned policy was never slower than the
-rule on any seed → `ab_comparison/ab_comparison.png`. A fresh clone
-can re-run it from the committed trained table (~10 min):
-`python evaluate.py --ab 40 --q-from evaluation/eval_results_trained-policy.json`.
-A re-run makes the same decision on every seed; per-seed timings can
-differ by a few hundredths of a second, which can move one borderline
+**Same safety record, 41% less waiting** on the crossings where traffic
+actually mattered. The learned policy was never slower than the rule on
+any seed → `ab_comparison/ab_comparison.png`. A fresh clone can re-run
+it from the committed trained table (~10 min):
+`python evaluate.py --ab 40 --q-from evaluation/eval_results_terminal-reward.json`.
+A re-run makes the same decision on every seed. Per-seed timings can
+differ by a few hundredths of a second, which can move a borderline
 seed across the 0.05s "contested" cut-off.
 
-**Learning and steady state** (100 randomized episodes each):
+*An earlier version reported 54%.* Its update rule bootstrapped WAIT
+and GO unevenly: a WAIT resolved with a car still nearby and built on
+that state's value, while a GO usually resolved on the never-consulted
+9m+ state, worth 0. On top of that, 7–9m was a single gap bucket. Its edge came
+from crossing in front of cars 7–8m out, which the evidence doesn't
+support: in training, a GO there caused a near miss. With each crossing
+scored as a terminal decision and 7–9m split at 8m, the agent waits at
+7–8m (as the rule does) and crosses at 8–9m. The 41% is the lower,
+honest figure. The earlier record is kept as
+`evaluation/eval_results_trained-policy.json`; it uses the old 10-state
+layout, so this version's `--q-from` rejects it.
 
-- **Learning from scratch** (blank Q-table): 100% navigation success,
-  mean 25.4s depot-to-gate — with every collision/near-miss
-  concentrated in the exploration phase (5 of 6 incident episodes in
-  the first 21; zero in the final 50) →
-  `evaluation/learning_curve_from-scratch.png`
-- **Trained policy**: 100% success, mean 25.6s, 0.01
-  collisions/episode → `evaluation/learning_curve_trained-policy.png`
+**Learning** (100 randomized episodes from a blank Q-table, current
+update rule): 100% navigation success, mean 25.7s depot-to-gate, 3
+collisions and 7 near misses in total. Every incident falls in the
+exploration phase (7 incident episodes, all within the first 49; none
+in the final 50) → `evaluation/learning_curve_terminal-reward.png`.
+The earlier rule's runs are kept for reference
+(`learning_curve_from-scratch.png`, `learning_curve_trained-policy.png`).
 
 The agent learns gap acceptance from scratch, converges to a stable
 policy and keeps it in subsequent runs, while the rule-based guards on
@@ -95,9 +105,9 @@ python evaluate.py             # run 20 headless episodes, print stats,
 Every run of `robot_sim.py` updates `q_table.json`, so the crossing
 agent continues learning across both GUI and headless runs. That file
 is not tracked in git: a fresh clone starts with a blank Q-table and
-trains its own, as shown by the from-scratch curve above. The final
+trains its own, as shown by the learning curve above. The final
 trained table is preserved as `final_q_table` inside
-`evaluation/eval_results_trained-policy.json`.
+`evaluation/eval_results_terminal-reward.json`.
 
 ### GUI controls
 
@@ -195,27 +205,36 @@ direction.
 At the service-road crossing the WAIT/GO decision is *learned*, not
 hard-coded:
 
-- **State (10):** gap to the nearest car, in 5 buckets
-  (0–3 / 3–5 / 5–7 / 7–9 / 9+ m) × whether that car is **approaching
-  or receding** — the same 6m gap is safe behind a receding car and a
-  near-miss in front of an approaching one
+- **State (12):** gap to the nearest car, in 6 buckets
+  (0–3 / 3–5 / 5–7 / 7–8 / 8–9 / 9+ m) × whether that car is
+  **approaching or receding**. The same 6m gap is safe behind a
+  receding car and a near-miss in front of an approaching one. 7–9m is
+  split because an approaching car at 7m and one at 9m are different
+  decisions: the service-road car always moves at 4 m/s, and the robot
+  needs ~1.8s to clear the lane. At 9m+ the agent isn't consulted
 - **Actions:** WAIT / GO — exactly one decision per approach
 - **Reward:** a GO is scored *after* the crossing completes: +10 if no
   car came within 2m of the robot, −10 otherwise. A WAIT earns
   +10 minus 1/s of waiting once traffic clears
-- **Learning:** tabular Q-learning (α=0.3, γ=0.9), ε-greedy
-  exploration decaying 0.30 → 0.05 across runs
-- **Persistence:** `q_table.json`, updated every crossing; the file's
-  state layout is validated on load and auto-reset if the schema
-  changed
+- **Learning:** tabular Q-learning with α=0.3 and ε-greedy exploration
+  decaying 0.30 → 0.05 across runs. Each crossing is a terminal
+  one-step decision, Q(s,a) += α(r − Q(s,a)), so Q(s,a) is the running
+  average reward of that action in that state. There's no γ·max Q(s')
+  bootstrap: one crossing's outcome doesn't depend on later decisions,
+  and bootstrapping had inflated WAIT values relative to GO
+- **Persistence:** `q_table.json`, updated every crossing. The file's
+  state layout is validated on load and the table is reset if the
+  schema changed. A table learned with the old bootstrapped update is
+  moved to `q_table.bootstrapped.json` and learning starts fresh
 
-A typical learned table — note the direction split at equal distance:
+The trained table, abridged. Note the direction split at equal
+distance, and the 7–8m / 8–9m split for an approaching car:
 
 ```
- 0-3m appr: WAIT=+6.2  GO=-2.2  -> prefers WAIT
- 5-7m rcdg: WAIT= 0.0  GO=+3.0  -> prefers GO
- 5-7m appr: WAIT=+5.4  GO=-2.0  -> prefers WAIT
- 7-9m appr: WAIT= 0.0  GO=+11.7 -> prefers GO
+ 5-7m rcdg: WAIT=+10.0  GO=+10.0  -> prefers GO (tie)
+ 5-7m appr: WAIT= +7.9  GO=-10.0  -> prefers WAIT
+ 7-8m appr: WAIT=  0.0  GO= -4.0  -> prefers WAIT
+ 8-9m appr: WAIT= +7.3  GO=+10.0  -> prefers GO
 ```
 
 ### Round trip (`SIM_RETURN=1`)
@@ -306,7 +325,7 @@ python evaluate.py --seed-start 1   # reproducible seeds 1..N
 python evaluate.py --time-limit 180 # per-episode sim-time cap
 python evaluate.py --tag baseline   # label outputs: learning_curve_baseline.png
 python evaluate.py --ab 40          # paired A/B: learned policy vs fixed rule
-python evaluate.py --ab 40 --q-from evaluation/eval_results_trained-policy.json
+python evaluate.py --ab 40 --q-from evaluation/eval_results_terminal-reward.json
                                     # same, on the committed trained table
 python evaluate.py --explore 30     # try every never-tried crossing action
 ```
@@ -332,7 +351,7 @@ how a fresh clone, which has no `q_table.json`, reproduces the result
 above from the committed trained table:
 
 ```bash
-python evaluate.py --ab 40 --q-from evaluation/eval_results_trained-policy.json
+python evaluate.py --ab 40 --q-from evaluation/eval_results_terminal-reward.json
 ```
 
 A missing, malformed or all-zero table is rejected before any episode
@@ -416,14 +435,15 @@ GUI paces in real time.
 ## Tests & CI
 
 ```bash
-python -m pytest -v        # 36 tests, ~2 min locally
+python -m pytest -v        # 39 tests, ~2 min locally
 ```
 
 - **Unit tests** — `nav_map`'s geometry (marker rotation, road
   polygons, view centring, zoom limits) and `evaluate`'s helpers
   (Q-table deltas, rolling success rate, the `--q-from` loader
-  including rejection of missing, malformed and untrained tables, and
-  `--explore`'s untried-action and greedy-policy checks)
+  including rejection of missing, malformed, untrained and
+  older-layout tables, and `--explore`'s untried-action and
+  greedy-policy checks)
 - **End-to-end tests** — full headless episodes of `robot_sim.py`
   (seeded and unseeded) asserting the robot reaches the gate; the round
   trip returning to the depot and the fleet deploying a second robot,
@@ -431,7 +451,8 @@ python -m pytest -v        # 36 tests, ~2 min locally
   the crossing decision both ways (an all-WAIT and an all-GO table)
   without touching `q_table.json`, and a bad table stopping the run;
   `SIM_EXPLORE` taking a never-tried WAIT over a greedy GO, and refusing
-  to run frozen;
+  to run frozen; the crossing update being terminal (exact ±10 targets,
+  no bootstrap) and an action's first try taking its reward outright;
   and a capped capture
   run asserting the composite GIF pipeline produces a valid two-panel
   animation
@@ -443,9 +464,13 @@ episodes; direct unit tests for them await the planned module split.
 
 ## Known limitations
 
-- The Q-state encodes gap + direction but not car speed, and only the
-  service-road crossing is learned — the apron roads use the fixed
-  predictive rule
+- The Q-state encodes gap + direction but not car speed (the
+  service-road car always moves at 4 m/s, so here gap stands in for
+  time), and only the service-road crossing is learned — the apron
+  roads use the fixed predictive rule
+- Each state-action value rests on few samples: 7–8m approaching has
+  tried GO only twice (one near miss) and WAIT never, so its WAIT
+  choice is cautious rather than well measured
 - No same-lane traffic handling (the taxiway is kept car-free by
   design; there is no overtaking behavior)
 - Two robots run without a dispatcher: they stay out of phase by
