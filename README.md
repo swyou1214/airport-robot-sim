@@ -479,3 +479,10 @@ episodes; direct unit tests for them await the planned module split.
 - The robot reads car positions from the physics engine directly — no
   simulated sensors or noise
 - With ε floored at 0.05, rarely-visited Q-states fill in slowly
+
+## Development note
+
+Built with [Claude Code](https://claude.com/claude-code) as a coding
+assistant. Problem framing, experiment design and decisions on what to
+test and keep are my own; all results are reproducible with the
+commands above.
